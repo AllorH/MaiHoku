@@ -1,0 +1,18 @@
+app/src/main/java/io/github/xiaotong6666/maihoku/features/googleone/GoogleOneBillingSession.kt
+  h_b23a6a8439c0dd 53,134,148,412-669,1738-1748
+app/src/main/res/values-zh/googleone_strings.xml
+  h_b23a6a8439c0dd 45-51
+app/src/main/res/values/googleone_strings.xml
+  h_b23a6a8439c0dd 45-51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "64bde72eb9bda97991a022a3c1e23afd40239138",
+  "prompts": {},
+  "humans": {
+    "h_b23a6a8439c0dd": {
+      "author": "unknown"
+    }
+  }
+}

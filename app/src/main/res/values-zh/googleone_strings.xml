@@ -42,6 +42,13 @@
     <string name="googleone_report_share">分享 JSON</string>
     <string name="googleone_report_share_failed">无法打开系统分享界面。</string>
     <string name="googleone_menu_play_subscriptions">打开 Play 订阅管理</string>
+    <string name="googleone_menu_multi_launch">多 SKU 同时拉起…</string>
+    <string name="googleone_multi_skus_title">多 SKU 同时拉起</string>
+    <string name="googleone_multi_skus_hint">g1.2tb.ai.2months_eft\ng1.2tb.ai.6months_eft</string>
+    <string name="googleone_multi_skus_help">一行一个 SKU（空格、逗号、换行皆可）。命中的每个 SKU 的全部 offer 会拼进同一个 Play 收银台。最多 %1$d 个。</string>
+    <string name="googleone_multi_skus_launch">查询并拉起</string>
+    <string name="googleone_multi_no_items">这些 SKU 没有查到可拉起的 offer，未打开收银台。</string>
+    <string name="googleone_multi_checkout_failed">多 SKU 拉起失败：%1$d %2$s</string>
     <string name="googleone_play_subscriptions_failed">无法打开 Google Play 订阅管理页面。</string>
     <string name="googleone_menu_status">查看当前订阅（只读）</string>
     <string name="googleone_custom_skus_title">查询指定 SKU</string>

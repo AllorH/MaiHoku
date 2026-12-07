@@ -50,6 +50,7 @@ internal class GoogleOneBillingSession(activity: Activity) {
 
     @Volatile private var closed = false
     private var lastSkuInput = ""
+    private var lastMultiSkuInput = DEFAULT_MULTI_SKUS.joinToString("\n")
     private var lastQueryReport: GoogleOneQueryReport? = null
     private var activeQueryReportId: Int? = null
     private var queryProgressDialog: AlertDialog? = null
@@ -130,6 +131,7 @@ internal class GoogleOneBillingSession(activity: Activity) {
             text(activity, R.string.googleone_menu_report),
             text(activity, R.string.googleone_menu_cached_skus),
             text(activity, R.string.googleone_menu_play_subscriptions),
+            text(activity, R.string.googleone_menu_multi_launch),
         )
         AlertDialog.Builder(activity)
             .setTitle(text(activity, R.string.googleone_menu_title))
@@ -143,6 +145,7 @@ internal class GoogleOneBillingSession(activity: Activity) {
                     5 -> showReport(activity)
                     6 -> showCachedSkuFilters(activity)
                     7 -> openPlaySubscriptions(activity)
+                    8 -> showMultiLaunchInput(activity)
                 }
             }
             .setNegativeButton(text(activity, R.string.googleone_cancel), null)
@@ -404,6 +407,264 @@ internal class GoogleOneBillingSession(activity: Activity) {
                 }
             }
             .show()
+    }
+
+    // ------------------------------------------------------------------
+    // 多 SKU 同时拉起（自定义列表）：把多个 SKU 的 offer 拼成多项
+    // ProductDetailsParams，一次性塞进同一个 launchBillingFlow。
+    // ------------------------------------------------------------------
+    private fun showMultiLaunchInput(activity: Activity) {
+        val input = EditText(activity).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 6
+            maxLines = 14
+            hint = text(activity, R.string.googleone_multi_skus_hint)
+            setText(lastMultiSkuInput)
+            setSelection(this.text.length)
+        }
+        AlertDialog.Builder(activity)
+            .setTitle(text(activity, R.string.googleone_multi_skus_title))
+            .setMessage(text(activity, R.string.googleone_multi_skus_help, GoogleOneSkuParser.MAX_SKUS))
+            .setView(input)
+            .setNegativeButton(text(activity, R.string.googleone_cancel), null)
+            .setPositiveButton(text(activity, R.string.googleone_multi_skus_launch)) { _, _ ->
+                val raw = input.text.toString()
+                lastMultiSkuInput = raw
+                try {
+                    val ids = GoogleOneSkuParser.parse(raw)
+                    queryMultiAndLaunch(ids)
+                } catch (error: GoogleOneSkuParser.InvalidInput) {
+                    Log.w(TAG, "Invalid multi SKU input: " + error.message)
+                    val messageId = when (error.reason) {
+                        GoogleOneSkuParser.InputError.TOO_LONG -> R.string.googleone_sku_error_too_long
+                        GoogleOneSkuParser.InputError.EMPTY -> R.string.googleone_sku_error_empty
+                        GoogleOneSkuParser.InputError.INVALID_ID -> R.string.googleone_sku_error_invalid
+                        GoogleOneSkuParser.InputError.TOO_MANY -> R.string.googleone_sku_error_too_many
+                    }
+                    notice(messageId)
+                }
+            }
+            .show()
+    }
+
+    /** 查询若干 SKU 的 ProductDetails，收集所有 offer，组装多项后一次性 launchBillingFlow。 */
+    private fun queryMultiAndLaunch(productIds: List<String>) {
+        // 复用现有 report 结构做统计
+        lastQueryReport?.cancel()
+        activeQueryReportId = null
+        val report = GoogleOneQueryReport(productIds)
+        lastQueryReport = report
+        startBillingSession(
+            R.string.googleone_querying,
+            onFailed = { code ->
+                if (code != null) report.recordBillingEvent("billing_setup_failure", code)
+                finishReportWithFailure(report, null)
+            },
+        ) { billing, id ->
+            activeQueryReportId = id
+            report.recordBillingEvent("billing_setup", BillingClient.BillingResponseCode.OK)
+            onActivity(id) {
+                showQueryProgress(it, id, productIds.size)
+                queryProductsForMultiLaunch(billing, id, productIds, report)
+            }
+        }
+    }
+
+    /**
+     * 与 queryProducts 类似，但结束时不显示 offer 过滤列表，而是把命中的所有 offer
+     * 拼成多项 ProductDetailsParams 并直接拉起收银台。
+     * 说明：每个 SKU 的所有 offer 都会加入（按需求）；若 Play 因互斥/资格拒绝，会返回错误码。
+     */
+    private fun queryProductsForMultiLaunch(
+        billing: BillingClient,
+        id: Int,
+        productIds: List<String>,
+        report: GoogleOneQueryReport,
+    ) {
+        val batches = productIds.chunked(GoogleOneSkuParser.BATCH_SIZE)
+        val found = LinkedHashMap<String, ProductDetails>()
+        val attempts = IntArray(batches.size)
+        val retryQueue = ArrayDeque<Int>()
+        var nextIndex = 0
+        var active = 0
+        var completed = 0
+        var stopped = false
+        var pumpScheduled = false
+        var concurrency = QUERY_MAX_CONCURRENCY
+        var nextLaunchAt = 0L
+        var pauseUntil = 0L
+        lateinit var pump: () -> Unit
+
+        fun stopOnFailure(index: Int, code: Int, message: String, timedOut: Boolean) {
+            if (stopped || !isCurrent(id) || report.status != "running") return
+            stopped = true
+            report.recordBatch(batches[index], code, emptyList(), emptyList())
+            finishReportWithFailure(report, index + 1)
+            if (timedOut) {
+                failure(id, R.string.googleone_query_timeout, index + 1, batches.size)
+            } else {
+                failure(id, R.string.googleone_query_batch_failed, index + 1, batches.size, code, message)
+            }
+        }
+
+        fun onBatchResult(index: Int, code: Int, message: String, returned: List<ProductDetails>) {
+            if (stopped || !isCurrent(id) || report.status != "running") return
+            if (code != BillingClient.BillingResponseCode.OK) {
+                val transient = code == BillingClient.BillingResponseCode.SERVICE_TIMEOUT ||
+                    code == BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE ||
+                    code == BillingClient.BillingResponseCode.SERVICE_DISCONNECTED ||
+                    code == BillingClient.BillingResponseCode.ERROR
+                if (transient && attempts[index] < QUERY_MAX_RETRIES) {
+                    attempts[index]++
+                    concurrency = 1
+                    report.recordBillingEvent("query_retry", code)
+                    retryQueue.addLast(index)
+                    pauseUntil = maxOf(pauseUntil, SystemClock.uptimeMillis() + 500L * attempts[index])
+                    pump()
+                } else {
+                    stopOnFailure(index, code, message, code == BillingClient.BillingResponseCode.SERVICE_TIMEOUT)
+                }
+                return
+            }
+            val requested = batches[index]
+            val actual = returned.filter { it.productId in requested }
+            val offers = actual.flatMap { product ->
+                product.subscriptionOfferDetails.orEmpty().map { offer ->
+                    offerFrom(product, offer).toReportOffer()
+                }
+            }
+            report.recordBatch(requested, code, returned.map { it.productId }, offers)
+            actual.forEach { found[it.productId] = it }
+            runCatching { foundSkuCache.record(actual.map { it.productId }, offers) }
+                .onFailure { Log.w(TAG, "Unable to save found SKUs", it) }
+            completed++
+            updateQueryProgress(id, report.summaryCounts())
+            pump()
+        }
+
+        fun launchBatch(index: Int) {
+            active++
+            nextLaunchAt = SystemClock.uptimeMillis() + QUERY_LAUNCH_INTERVAL_MS
+            val finished = AtomicBoolean(false)
+            val watchdog = Runnable {
+                if (!finished.compareAndSet(false, true)) return@Runnable
+                active--
+                onBatchResult(index, BillingClient.BillingResponseCode.SERVICE_TIMEOUT, "", emptyList())
+            }
+            uiHandler.postDelayed(watchdog, QUERY_BATCH_TIMEOUT_MS)
+            try {
+                val products = batches[index].map { sku ->
+                    QueryProductDetailsParams.Product.newBuilder()
+                        .setProductId(sku)
+                        .setProductType(BillingClient.ProductType.SUBS)
+                        .build()
+                }
+                val params = QueryProductDetailsParams.newBuilder().setProductList(products).build()
+                billing.queryProductDetailsAsync(
+                    params,
+                    ProductDetailsResponseListener { result, details ->
+                        uiHandler.post {
+                            if (!finished.compareAndSet(false, true)) return@post
+                            uiHandler.removeCallbacks(watchdog)
+                            active--
+                            onBatchResult(index, result.responseCode, result.debugMessage, details.orEmpty())
+                        }
+                    },
+                )
+            } catch (error: Throwable) {
+                if (finished.compareAndSet(false, true)) {
+                    uiHandler.removeCallbacks(watchdog)
+                    active--
+                    Log.w(TAG, "Product query failed", error)
+                    onBatchResult(index, BillingClient.BillingResponseCode.ERROR, error.javaClass.simpleName, emptyList())
+                }
+            }
+        }
+
+        pump = {
+            if (!stopped && isCurrent(id) && report.status == "running") {
+                if (completed == batches.size && active == 0) {
+                    stopped = true
+                    report.complete()
+                    onActivity(id) {
+                        queryProgressDialog?.dismiss()
+                        queryProgressDialog = null
+                        launchMultiSkuCheckout(it, id, productIds, found)
+                    }
+                } else if (!pumpScheduled && active < concurrency && (retryQueue.isNotEmpty() || nextIndex < batches.size)) {
+                    val now = SystemClock.uptimeMillis()
+                    val delay = maxOf(nextLaunchAt - now, pauseUntil - now, 0L)
+                    if (delay > 0L) {
+                        pumpScheduled = true
+                        uiHandler.postDelayed({
+                            pumpScheduled = false
+                            pump()
+                        }, delay)
+                    } else {
+                        val index = if (retryQueue.isEmpty()) nextIndex++ else retryQueue.removeFirst()
+                        launchBatch(index)
+                        pump()
+                    }
+                }
+            }
+        }
+        pump()
+    }
+
+    /**
+     * 把命中的 SKU 的所有 offer 拼成多项 ProductDetailsParams，一次性 launchBillingFlow。
+     * 每个 SKU 的每个 offer 都会生成一个 item（按需求"全部 offer 都加"）。
+     */
+    private fun launchMultiSkuCheckout(
+        activity: Activity,
+        id: Int,
+        requestedIds: List<String>,
+        found: Map<String, ProductDetails>,
+    ) {
+        if (!isCurrent(id) || activity.isFinishing || activity.isDestroyed) return
+        val billing = client ?: return
+        val items = ArrayList<BillingFlowParams.ProductDetailsParams>()
+        for (sku in requestedIds) {
+            val product = found[sku] ?: continue
+            val offers = product.subscriptionOfferDetails.orEmpty()
+            if (offers.isEmpty()) continue
+            for (offer in offers) {
+                if (offer.offerToken.isNullOrBlank()) continue
+                items.add(
+                    BillingFlowParams.ProductDetailsParams.newBuilder()
+                        .setProductDetails(product)
+                        .setOfferToken(offer.offerToken)
+                        .build(),
+                )
+            }
+        }
+        if (items.isEmpty()) {
+            notice(R.string.googleone_multi_no_items)
+            return
+        }
+        try {
+            val params = BillingFlowParams.newBuilder()
+                .setProductDetailsParamsList(items)
+                .build()
+            val result = billing.launchBillingFlow(activity, params)
+            recordBillingEventForQuery(
+                id,
+                "multi_checkout_launch",
+                result.responseCode,
+            )
+            Log.i(
+                TAG,
+                "Multi-SKU checkout launched; items=" + items.size +
+                    "; skus=" + requestedIds.joinToString(",") +
+                    "; response=" + result.responseCode + "; user must confirm manually",
+            )
+            if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+                failure(id, R.string.googleone_multi_checkout_failed, result.responseCode, result.debugMessage)
+            }
+        } catch (error: Throwable) {
+            Log.e(TAG, "Multi-SKU checkout launch failed", error)
+            failure(id, R.string.googleone_checkout_exception, error.javaClass.simpleName)
+        }
     }
 
     private fun query(productIds: List<String>) {
@@ -1474,6 +1735,17 @@ internal class GoogleOneBillingSession(activity: Activity) {
         const val GOOGLE_ONE_PACKAGE = "com.google.android.apps.subscriptions.red"
         const val OFFER_PAGE_SIZE = 25
         const val CACHED_PAGE_SIZE = 24
+        // 多 SKU 同时拉起的默认列表：来自 free 目录的免费试用档，已剔除 15 个月档。
+        val DEFAULT_MULTI_SKUS = listOf(
+            "g1.2tb.ai.18months_eft",
+            "g1.2tb.ai.12months_eft",
+            "g1.2tb.ai.9months_eft",
+            "g1.2tb.ai.6months_eft",
+            "g1.2tb.ai.4months_eft",
+            "g1.2tb.ai.3months_eft",
+            "g1.2tb.ai.2months_eft",
+            "g1.2tb.ai.1month_eft",
+        )
         const val QUERY_MAX_CONCURRENCY = 2
         const val QUERY_MAX_RETRIES = 2
         const val QUERY_LAUNCH_INTERVAL_MS = 100L

@@ -49,6 +49,16 @@
     <string name="googleone_multi_skus_launch">Query &amp; launch</string>
     <string name="googleone_multi_no_items">No queryable offers were found for these SKUs. Checkout not launched.</string>
     <string name="googleone_multi_checkout_failed">Multi-SKU checkout failed: %1$d %2$s</string>
+    <string name="googleone_menu_trial_stack">Pro trial stack (scan &amp; open)…</string>
+    <string name="googleone_trial_stack_title">Pro trial stack</string>
+    <string name="googleone_trial_stack_confirm">Scan %1$d candidate SKUs, keep only free first-phase offers, drop the 15-month tier, sort by duration, then stack them into one Play checkout. Today\'s charge stays US$0.00.</string>
+    <string name="googleone_trial_stack_start">Scan</string>
+    <string name="googleone_trial_stack_empty">No free-trial offers found for these candidates.</string>
+    <string name="googleone_trial_stack_line">%1$d  %2$s  [%3$s]  %4$s</string>
+    <string name="googleone_trial_stack_skipped">Dropped 15-month tier: %1$s</string>
+    <string name="googleone_trial_stack_ready_title">%1$d trials ready</string>
+    <string name="googleone_trial_stack_ready_msg">%1$d free-trial items, longest %2$s (benefit is the longest one, not cumulative). Checkout below, review then confirm in Play.</string>
+    <string name="googleone_trial_stack_launch">Open checkout</string>
     <string name="googleone_play_subscriptions_failed">Unable to open Google Play subscription management.</string>
     <string name="googleone_menu_status">Current subscriptions (read-only)</string>
     <string name="googleone_custom_skus_title">Query specific SKUs</string>

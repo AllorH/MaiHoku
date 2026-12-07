@@ -49,6 +49,16 @@
     <string name="googleone_multi_skus_launch">查询并拉起</string>
     <string name="googleone_multi_no_items">这些 SKU 没有查到可拉起的 offer，未打开收银台。</string>
     <string name="googleone_multi_checkout_failed">多 SKU 拉起失败：%1$d %2$s</string>
+    <string name="googleone_menu_trial_stack">Pro 试用叠加（自动扫描开通）…</string>
+    <string name="googleone_trial_stack_title">Pro 试用叠加</string>
+    <string name="googleone_trial_stack_confirm">扫描 %1$d 个候选 SKU，只保留首期免费的 offer，剔除 15 个月档，按时长排序，然后全部塞进同一个 Play 收银台。今天扣款仍为 US$0.00。</string>
+    <string name="googleone_trial_stack_start">开始扫描</string>
+    <string name="googleone_trial_stack_empty">这些候选 SKU 没有查到免费试用 offer。</string>
+    <string name="googleone_trial_stack_line">%1$d  %2$s  [%3$s]  %4$s</string>
+    <string name="googleone_trial_stack_skipped">已剔除 15 个月档：%1$s</string>
+    <string name="googleone_trial_stack_ready_title">%1$d 份试用就绪</string>
+    <string name="googleone_trial_stack_ready_msg">%1$d 份免费试用，最长 %2$s（权益取最长那份，不是累加）。下方拉起收银台，核对后在 Play 确认。</string>
+    <string name="googleone_trial_stack_launch">拉起收银台</string>
     <string name="googleone_play_subscriptions_failed">无法打开 Google Play 订阅管理页面。</string>
     <string name="googleone_menu_status">查看当前订阅（只读）</string>
     <string name="googleone_custom_skus_title">查询指定 SKU</string>

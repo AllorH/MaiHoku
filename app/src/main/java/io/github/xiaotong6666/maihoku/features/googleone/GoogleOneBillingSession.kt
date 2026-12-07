@@ -38,6 +38,7 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 import io.github.xiaotong6666.maihoku.MaiHokuLog as Log
 
 /** Activity-bound Billing client; all purchases require manual confirmation. */
@@ -132,6 +133,7 @@ internal class GoogleOneBillingSession(activity: Activity) {
             text(activity, R.string.googleone_menu_cached_skus),
             text(activity, R.string.googleone_menu_play_subscriptions),
             text(activity, R.string.googleone_menu_multi_launch),
+            text(activity, R.string.googleone_menu_trial_stack),
         )
         AlertDialog.Builder(activity)
             .setTitle(text(activity, R.string.googleone_menu_title))
@@ -146,6 +148,7 @@ internal class GoogleOneBillingSession(activity: Activity) {
                     6 -> showCachedSkuFilters(activity)
                     7 -> openPlaySubscriptions(activity)
                     8 -> showMultiLaunchInput(activity)
+                    9 -> showTrialStack(activity)
                 }
             }
             .setNegativeButton(text(activity, R.string.googleone_cancel), null)
@@ -664,6 +667,301 @@ internal class GoogleOneBillingSession(activity: Activity) {
         } catch (error: Throwable) {
             Log.e(TAG, "Multi-SKU checkout launch failed", error)
             failure(id, R.string.googleone_checkout_exception, error.javaClass.simpleName)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pro 试用叠加（移植自 free/pro_trials.py）：
+    // 扫描 18 个候选 SKU -> 只留首期免费(micros==0) -> 剔除 15 个月档 ->
+    // 按时长升序排序 -> 每 SKU 取该免费 offer 的 token -> 一次塞进同一收银台。
+    // ------------------------------------------------------------------
+    private fun showTrialStack(activity: Activity) {
+        AlertDialog.Builder(activity)
+            .setTitle(text(activity, R.string.googleone_trial_stack_title))
+            .setMessage(text(activity, R.string.googleone_trial_stack_confirm, TRIAL_STACK_SKUS.size))
+            .setNegativeButton(text(activity, R.string.googleone_cancel), null)
+            .setPositiveButton(text(activity, R.string.googleone_trial_stack_start)) { _, _ ->
+                scanAndStackTrials()
+            }
+            .show()
+    }
+
+    private fun scanAndStackTrials() {
+        val productIds = TRIAL_STACK_SKUS
+        lastQueryReport?.cancel()
+        activeQueryReportId = null
+        val report = GoogleOneQueryReport(productIds)
+        lastQueryReport = report
+        startBillingSession(
+            R.string.googleone_querying,
+            onFailed = { code ->
+                if (code != null) report.recordBillingEvent("billing_setup_failure", code)
+                finishReportWithFailure(report, null)
+            },
+        ) { billing, id ->
+            activeQueryReportId = id
+            report.recordBillingEvent("billing_setup", BillingClient.BillingResponseCode.OK)
+            onActivity(id) {
+                showQueryProgress(it, id, productIds.size)
+                queryTrialCandidates(billing, id, productIds, report)
+            }
+        }
+    }
+
+    private fun queryTrialCandidates(
+        billing: BillingClient,
+        id: Int,
+        productIds: List<String>,
+        report: GoogleOneQueryReport,
+    ) {
+        val batches = productIds.chunked(GoogleOneSkuParser.BATCH_SIZE)
+        val found = LinkedHashMap<String, ProductDetails>()
+        val attempts = IntArray(batches.size)
+        val retryQueue = ArrayDeque<Int>()
+        var nextIndex = 0
+        var active = 0
+        var completed = 0
+        var stopped = false
+        var pumpScheduled = false
+        var concurrency = QUERY_MAX_CONCURRENCY
+        var nextLaunchAt = 0L
+        var pauseUntil = 0L
+        lateinit var pump: () -> Unit
+
+        fun stopOnFailure(index: Int, code: Int, message: String, timedOut: Boolean) {
+            if (stopped || !isCurrent(id) || report.status != "running") return
+            stopped = true
+            report.recordBatch(batches[index], code, emptyList(), emptyList())
+            finishReportWithFailure(report, index + 1)
+            if (timedOut) {
+                failure(id, R.string.googleone_query_timeout, index + 1, batches.size)
+            } else {
+                failure(id, R.string.googleone_query_batch_failed, index + 1, batches.size, code, message)
+            }
+        }
+
+        fun onBatchResult(index: Int, code: Int, message: String, returned: List<ProductDetails>) {
+            if (stopped || !isCurrent(id) || report.status != "running") return
+            if (code != BillingClient.BillingResponseCode.OK) {
+                val transient = code == BillingClient.BillingResponseCode.SERVICE_TIMEOUT ||
+                    code == BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE ||
+                    code == BillingClient.BillingResponseCode.SERVICE_DISCONNECTED ||
+                    code == BillingClient.BillingResponseCode.ERROR
+                if (transient && attempts[index] < QUERY_MAX_RETRIES) {
+                    attempts[index]++
+                    concurrency = 1
+                    report.recordBillingEvent("query_retry", code)
+                    retryQueue.addLast(index)
+                    pauseUntil = maxOf(pauseUntil, SystemClock.uptimeMillis() + 500L * attempts[index])
+                    pump()
+                } else {
+                    stopOnFailure(index, code, message, code == BillingClient.BillingResponseCode.SERVICE_TIMEOUT)
+                }
+                return
+            }
+            val requested = batches[index]
+            val actual = returned.filter { it.productId in requested }
+            val offers = actual.flatMap { product ->
+                product.subscriptionOfferDetails.orEmpty().map { offer -> offerFrom(product, offer).toReportOffer() }
+            }
+            report.recordBatch(requested, code, returned.map { it.productId }, offers)
+            actual.forEach { found[it.productId] = it }
+            runCatching { foundSkuCache.record(actual.map { it.productId }, offers) }
+                .onFailure { Log.w(TAG, "Unable to save found SKUs", it) }
+            completed++
+            updateQueryProgress(id, report.summaryCounts())
+            pump()
+        }
+
+        fun launchBatch(index: Int) {
+            active++
+            nextLaunchAt = SystemClock.uptimeMillis() + QUERY_LAUNCH_INTERVAL_MS
+            val finished = AtomicBoolean(false)
+            val watchdog = Runnable {
+                if (!finished.compareAndSet(false, true)) return@Runnable
+                active--
+                onBatchResult(index, BillingClient.BillingResponseCode.SERVICE_TIMEOUT, "", emptyList())
+            }
+            uiHandler.postDelayed(watchdog, QUERY_BATCH_TIMEOUT_MS)
+            try {
+                val products = batches[index].map { sku ->
+                    QueryProductDetailsParams.Product.newBuilder()
+                        .setProductId(sku)
+                        .setProductType(BillingClient.ProductType.SUBS)
+                        .build()
+                }
+                val params = QueryProductDetailsParams.newBuilder().setProductList(products).build()
+                billing.queryProductDetailsAsync(
+                    params,
+                    ProductDetailsResponseListener { result, details ->
+                        uiHandler.post {
+                            if (!finished.compareAndSet(false, true)) return@post
+                            uiHandler.removeCallbacks(watchdog)
+                            active--
+                            onBatchResult(index, result.responseCode, result.debugMessage, details.orEmpty())
+                        }
+                    },
+                )
+            } catch (error: Throwable) {
+                if (finished.compareAndSet(false, true)) {
+                    uiHandler.removeCallbacks(watchdog)
+                    active--
+                    Log.w(TAG, "Product query failed", error)
+                    onBatchResult(index, BillingClient.BillingResponseCode.ERROR, error.javaClass.simpleName, emptyList())
+                }
+            }
+        }
+
+        pump = {
+            if (!stopped && isCurrent(id) && report.status == "running") {
+                if (completed == batches.size && active == 0) {
+                    stopped = true
+                    report.complete()
+                    onActivity(id) {
+                        queryProgressDialog?.dismiss()
+                        queryProgressDialog = null
+                        buildAndLaunchTrialStack(it, id, productIds, found)
+                    }
+                } else if (!pumpScheduled && active < concurrency && (retryQueue.isNotEmpty() || nextIndex < batches.size)) {
+                    val now = SystemClock.uptimeMillis()
+                    val delay = maxOf(nextLaunchAt - now, pauseUntil - now, 0L)
+                    if (delay > 0L) {
+                        pumpScheduled = true
+                        uiHandler.postDelayed({
+                            pumpScheduled = false
+                            pump()
+                        }, delay)
+                    } else {
+                        val index = if (retryQueue.isEmpty()) nextIndex++ else retryQueue.removeFirst()
+                        launchBatch(index)
+                        pump()
+                    }
+                }
+            }
+        }
+        pump()
+    }
+
+    /**
+     * 移植 pro_trials.scan_trials：只留首期免费、去重、剔除 15 个月档、按时长升序，
+     * 每 SKU 取「该免费 offer」的 token；然后一次塞进同一收银台。
+     */
+    private fun buildAndLaunchTrialStack(
+        activity: Activity,
+        id: Int,
+        requestedIds: List<String>,
+        found: Map<String, ProductDetails>,
+    ) {
+        if (!isCurrent(id) || activity.isFinishing || activity.isDestroyed) return
+        val billing = client ?: return
+        val seen = HashSet<String>()
+        // (offer, days-in-months) —— 避免函数内 data class（Kotlin 不允许）
+        val trials = ArrayList<Pair<AvailableOffer, Double>>()
+        val skipped = ArrayList<String>()
+
+        for (sku in requestedIds) {
+            if (sku in seen) continue
+            val product = found[sku] ?: continue
+            for (offer in product.subscriptionOfferDetails.orEmpty()) {
+                val phases = offer.pricingPhases.pricingPhaseList
+                if (phases.isEmpty()) continue
+                val first = phases[0]
+                if (first.priceAmountMicros != 0L) continue           // 首期必须免费
+                val months = periodToMonths(first.billingPeriod, first.billingCycleCount)
+                if (months <= 0.0) continue
+                if (offer.offerToken.isNullOrBlank()) continue
+                seen.add(sku)
+                if (kotlin.math.abs(months - EXCLUDED_TRIAL_MONTHS) < 0.01) {
+                    skipped.add(sku)                                   // 剔除 15 个月档
+                } else {
+                    trials.add(offerFrom(product, offer) to months)
+                }
+                break                                                  // 每 SKU 只取第一个免费 offer
+            }
+        }
+
+        trials.sortBy { it.second }                                    // 时长升序（短在前）
+        if (trials.isEmpty()) {
+            notice(R.string.googleone_trial_stack_empty)
+            return
+        }
+
+        val summary = StringBuilder()
+        trials.forEachIndexed { i, t ->
+            val oid = t.first.details.offerId ?: t.first.details.basePlanId ?: "(base)"
+            summary.append(text(activity, R.string.googleone_trial_stack_line, i + 1, t.first.product.productId, oid, monthsLabel(t.second)))
+                .append('\n')
+        }
+        if (skipped.isNotEmpty()) {
+            summary.append(text(activity, R.string.googleone_trial_stack_skipped, skipped.joinToString(", ")))
+        }
+
+        AlertDialog.Builder(activity)
+            .setTitle(text(activity, R.string.googleone_trial_stack_ready_title, trials.size))
+            .setMessage(
+                text(activity, R.string.googleone_trial_stack_ready_msg, trials.size, monthsLabel(trials.last().second)) +
+                    "\n\n" + summary.toString(),
+            )
+            .setNegativeButton(text(activity, R.string.googleone_cancel), null)
+            .setPositiveButton(text(activity, R.string.googleone_trial_stack_launch)) { _, _ ->
+                val items = trials.map { t ->
+                    BillingFlowParams.ProductDetailsParams.newBuilder()
+                        .setProductDetails(t.first.product)
+                        .setOfferToken(t.first.details.offerToken)
+                        .build()
+                }
+                launchTrialStack(activity, id, items, trials.size)
+            }
+            .show()
+    }
+
+    private fun launchTrialStack(
+        activity: Activity,
+        id: Int,
+        items: List<BillingFlowParams.ProductDetailsParams>,
+        count: Int,
+    ) {
+        if (!isCurrent(id) || activity.isFinishing || activity.isDestroyed) return
+        val billing = client ?: return
+        if (items.isEmpty()) {
+            notice(R.string.googleone_trial_stack_empty)
+            return
+        }
+        try {
+            val params = BillingFlowParams.newBuilder()
+                .setProductDetailsParamsList(items)
+                .build()
+            val result = billing.launchBillingFlow(activity, params)
+            recordBillingEventForQuery(id, "trial_stack_launch", result.responseCode)
+            Log.i(TAG, "Trial stack checkout launched; items=" + count + "; response=" + result.responseCode)
+            if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+                failure(id, R.string.googleone_multi_checkout_failed, result.responseCode, result.debugMessage)
+            }
+        } catch (error: Throwable) {
+            Log.e(TAG, "Trial stack checkout launch failed", error)
+            failure(id, R.string.googleone_checkout_exception, error.javaClass.simpleName)
+        }
+    }
+
+    /** 周期 -> 月数（P1M=1, P1Y=12, P1W=7/30, P1D=1/30），乘 billingCycleCount。 */
+    private fun periodToMonths(period: String?, cycles: Int): Double {
+        if (period.isNullOrBlank()) return 0.0
+        val m = Regex("^P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?$").matchEntire(period) ?: return 0.0
+        val years = m.groupValues[1].ifEmpty { "0" }.toIntOrNull() ?: 0
+        val months = m.groupValues[2].ifEmpty { "0" }.toIntOrNull() ?: 0
+        val weeks = m.groupValues[3].ifEmpty { "0" }.toIntOrNull() ?: 0
+        val days = m.groupValues[4].ifEmpty { "0" }.toIntOrNull() ?: 0
+        val perCycle = years * 12 + months + weeks * 7.0 / 30.0 + days / 30.0
+        return perCycle * (if (cycles > 0) cycles else 1)
+    }
+
+    private fun monthsLabel(m: Double): String {
+        if (m <= 0) return "?"
+        return if (kotlin.math.abs(m - m.roundToInt()) < 0.01) {
+            val n = m.roundToInt()
+            if (n % 12 == 0 && n >= 12) "%d 个月(%d 年)".format(n, n / 12) else "%d 个月".format(n)
+        } else {
+            "%.1f 个月".format(m)
         }
     }
 
@@ -1735,6 +2033,28 @@ internal class GoogleOneBillingSession(activity: Activity) {
         const val GOOGLE_ONE_PACKAGE = "com.google.android.apps.subscriptions.red"
         const val OFFER_PAGE_SIZE = 25
         const val CACHED_PAGE_SIZE = 24
+        // Pro 试用叠加：来自 free/pro_trials.py 的 18 个候选 SKU。
+        const val EXCLUDED_TRIAL_MONTHS = 15.0
+        val TRIAL_STACK_SKUS = listOf(
+            "g1.2tb.ai.18months_eft",
+            "g1.2tb.ai.12months_eft",
+            "g1.2tb.ai.9months_eft",
+            "g1.2tb.ai.6months_eft",
+            "g1.2tb.ai.4months_eft",
+            "g1.2tb.ai.3months_eft",
+            "g1.2tb.ai.2months_eft",
+            "g1.2tb.ai.1month_eft",
+            "g1.2tb.ai.subs_variant",
+            "g1.5tb.ai.12months_eft",
+            "g1.5tb.ai.6months_eft",
+            "g1.30tb.ai.12months_eft",
+            "g1.play.2tb.ai",
+            "g1.play.2tb.ai.student",
+            "g1.play.ai",
+            "g1.ai.2tb.12months_eft",
+            "g1.ai.5tb.12months_eft",
+            "g1.gemini.2tb.12months_eft",
+        )
         // 多 SKU 同时拉起的默认列表：来自 free 目录的免费试用档，已剔除 15 个月档。
         val DEFAULT_MULTI_SKUS = listOf(
             "g1.2tb.ai.18months_eft",
